@@ -1,0 +1,33 @@
+name: Compilar APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Nombrar APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk DescargadorAccesible.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DescargadorAccesible
+          path: DescargadorAccesible.apk
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
+          gh release create "v$VERSION" DescargadorAccesible.apk --title "Descargador Accesible $VERSION" --notes "APK con su nombre, sin ZIP" || gh release upload "v$VERSION" DescargadorAccesible.apk --clobber
