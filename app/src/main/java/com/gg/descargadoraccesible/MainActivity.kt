@@ -2,6 +2,7 @@ package com.gg.descargadoraccesible
 
 import android.app.Activity
 import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -9,34 +10,41 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.view.View
+import android.view.WindowManager
+import android.webkit.MimeTypeMap
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.File
+import java.io.IOException
+import java.net.CookieHandler
+import java.net.CookieManager
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var estado: TextView
     private lateinit var lista: LinearLayout
     private lateinit var campoUrl: EditText
-
-    data class Video(val titulo: String, val url: String, val referer: String)
-
-    private val agente = "Mozilla/5.0 (Linux; Android 14; moto g power 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-    private val extensiones = listOf(".mp4", ".webm", ".mkv", ".mov", ".m4v", ".m3u8")
+    private var busqueda = 0
+    private val enCurso = HashSet<String>()
+    private val carpeta = "Videos descargados de Descargador Accesible"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CookieHandler.setDefault(CookieManager())
         val raiz = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
         }
         raiz.addView(TextView(this).apply {
-            text = "Descargador Accesible, versión 1.2"
+            text = "Descargador Accesible, versión 1.3"
             textSize = 24f
         })
         raiz.addView(TextView(this).apply {
@@ -45,16 +53,12 @@ class MainActivity : Activity() {
         })
         campoUrl = EditText(this).apply {
             hint = "Pega aquí el enlace de la página o del video"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             textSize = 18f
             minHeight = 140
         }
         raiz.addView(campoUrl)
-        raiz.addView(Button(this).apply {
-            text = "Buscar videos en esta página"
-            textSize = 20f
-            minHeight = 150
-            setOnClickListener { buscarVideos() }
-        })
+        raiz.addView(boton("Buscar videos en esta página", 20f) { buscarVideos() })
         estado = TextView(this).apply {
             text = "Listo. Pega un enlace y toca Buscar videos."
             textSize = 18f
@@ -66,158 +70,44 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(raiz) })
     }
 
+    private fun boton(etiqueta: String, tamano: Float = 19f, accion: () -> Unit) = Button(this).apply {
+        text = etiqueta
+        textSize = tamano
+        minHeight = 140
+        setOnClickListener { accion() }
+    }
+
     private fun decir(texto: String) {
         runOnUiThread { estado.text = texto }
     }
 
-    private fun esDirecto(url: String): Boolean {
-        val sinQuery = url.substringBefore("?").lowercase()
-        return extensiones.any { sinQuery.endsWith(it) }
+    private fun explicar(e: Throwable) = when (e) {
+        is UnknownHostException -> "no encontré ese sitio; revisa el enlace y tu internet"
+        is SocketTimeoutException -> "el sitio tardó demasiado en responder"
+        is SSLException -> "falló la conexión segura con el sitio"
+        else -> e.message ?: e.javaClass.simpleName
     }
 
     private fun buscarVideos() {
-        val texto = campoUrl.text.toString().trim()
-        if (texto.isEmpty()) { decir("Primero pega un enlace."); return }
-        val enlaceEnTexto = Regex("""https?://[^\s"'<>]+""").find(texto)?.value
-        var url = enlaceEnTexto ?: texto
-        if (!url.startsWith("http")) url = "https://$url"
+        val url = Analizador.enlaceDe(campoUrl.text.toString().trim())
+            ?: return decir("Primero pega un enlace completo.")
+        val actual = ++busqueda
         decir("Buscando videos, espera un momento.")
         lista.removeAllViews()
         thread {
-            try {
-                val videos = detectarVideos(url)
-                runOnUiThread {
+            val resultado = runCatching { Buscador.detectar(url) }
+            runOnUiThread {
+                // Si ya empezó otra búsqueda, este resultado es viejo.
+                if (actual != busqueda || isDestroyed) return@runOnUiThread
+                resultado.onSuccess { videos ->
                     if (videos.isEmpty()) {
                         decir("No encontré videos descargables en esa página. Puede que los videos estén protegidos o que la página cargue los videos de otra forma. Prueba con el enlace directo del video.")
                     } else {
-                        decir("Encontré ${videos.size} video o videos. Abajo tienes cada uno con sus botones Reproducir, Compartir y Descargar.")
+                        val cuantos = if (videos.size == 1) "1 video" else "${videos.size} videos"
+                        decir("Encontré $cuantos. Abajo tienes cada uno con sus botones Reproducir, Compartir y Descargar.")
                         videos.forEachIndexed { i, v -> agregarVideo(i + 1, v) }
                     }
-                }
-            } catch (e: Exception) {
-                decir("No pude abrir esa página. Revisa el enlace y tu internet. Error: ${e.message}")
-            }
-        }
-    }
-
-    private fun abrirConexion(url: String, referer: String): HttpURLConnection {
-        val con = URL(url).openConnection() as HttpURLConnection
-        con.instanceFollowRedirects = false
-        con.setRequestProperty("User-Agent", agente)
-        con.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,video/mp4,*/*;q=0.8")
-        con.setRequestProperty("Accept-Language", "es-MX,es;q=0.9,en;q=0.8")
-        con.setRequestProperty("Referer", referer)
-        con.connectTimeout = 20000
-        con.readTimeout = 30000
-        return con
-    }
-
-    private fun descargarTexto(url: String, referer: String = url): Pair<String, String> {
-        var actual = url
-        var reintentado = false
-        repeat(6) {
-            val con = abrirConexion(actual, referer)
-            val codigo = con.responseCode
-            if (codigo == 403 || codigo == 404) {
-                val alt = when {
-                    actual.contains("://www.") -> actual.replace("://www.", "://")
-                    actual.startsWith("https://") -> actual.replaceFirst("https://", "https://www.")
-                    else -> actual
-                }
-                con.disconnect()
-                if (alt != actual && !reintentado) {
-                    reintentado = true
-                    actual = alt
-                } else {
-                    throw Exception(if (codigo == 404) "la página no existe o el enlace está incompleto (error 404). Revisa que copiaste el enlace completo" else "la página bloqueó el acceso automático (error 403). Prueba con el enlace directo del video")
-                }
-            } else if (codigo in 300..399) {
-                val destino = con.getHeaderField("Location") ?: return Pair("", actual)
-                actual = URL(URL(actual), destino).toString()
-                con.disconnect()
-            } else if (codigo >= 400) {
-                con.disconnect()
-                throw Exception("la página respondió con error $codigo")
-            } else {
-                val tipo = con.contentType ?: ""
-                val texto = if (tipo.contains("html") || tipo.contains("text") || tipo.contains("mpegurl")) {
-                    con.inputStream.bufferedReader().use { it.readText() }
-                } else ""
-                con.disconnect()
-                return Pair(texto, actual)
-            }
-        }
-        return Pair("", actual)
-    }
-
-    private fun detectarVideos(url: String): List<Video> {
-        val encontrados = LinkedHashMap<String, Video>()
-        if (esDirecto(url)) {
-            encontrados[url] = Video("Video directo", url, url)
-            return encontrados.values.toList()
-        }
-        val (html, final) = descargarTexto(url)
-        if (html.isEmpty()) {
-            encontrados[final] = Video("Video de esta página", final, url)
-            return encontrados.values.toList()
-        }
-        buscarEnHtml(html, final, encontrados, seguirReproductores = true)
-        return encontrados.values.toList().take(50)
-    }
-
-    private fun buscarEnHtml(htmlCrudo: String, base: String, encontrados: LinkedHashMap<String, Video>, seguirReproductores: Boolean) {
-        val html = htmlCrudo.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
-        val tituloPagina = Regex("(?is)<title[^>]*>(.*?)</title>").find(html)?.groupValues?.get(1)
-            ?.replace(Regex("<[^>]+>"), " ")?.trim()?.take(80)?.ifEmpty { "Video" } ?: "Video"
-
-        fun agregar(titulo: String, enlace: String) {
-            val limpio = enlace.trim()
-            if (limpio.isNotEmpty() && !encontrados.containsKey(limpio)) {
-                encontrados[limpio] = Video(titulo, limpio, base)
-            }
-        }
-        fun absoluto(enlace: String): String =
-            try { URL(URL(base), enlace).toString() } catch (e: Exception) { enlace }
-
-        val patronArchivo = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:mp4|webm|mkv|mov|m4v|m3u8)(?:\?[^\s"'<>\\]*)?""")
-        patronArchivo.findAll(html).forEach { agregar(tituloPagina, it.value) }
-
-        val patronSrc = Regex("""(?is)<(?:video|source)[^>]+(?:src|data-src)=["']([^"']+)["']""")
-        patronSrc.findAll(html).forEach { agregar(tituloPagina, absoluto(it.groupValues[1])) }
-
-        val patronOg = Regex("""(?is)<meta[^>]+(?:property|name)=["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["'][^>]+content=["']([^"']+)["']""")
-        patronOg.findAll(html).forEach { agregar(tituloPagina, absoluto(it.groupValues[1])) }
-        val patronOg2 = Regex("""(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["']""")
-        patronOg2.findAll(html).forEach { agregar(tituloPagina, absoluto(it.groupValues[1])) }
-
-        val patronPlataforma = Regex("""(?i)https?://(?:www\.)?(?:youtube\.com/watch\?v=[\w-]+|youtu\.be/[\w-]+|facebook\.com/[^"'\s]+/videos/\d+|fb\.watch/[\w-]+|instagram\.com/(?:reel|p)/[\w-]+|tiktok\.com/@[^"'\s]+/video/\d+)""")
-        patronPlataforma.findAll(html).forEach { agregar("Video de plataforma en $tituloPagina", it.value) }
-
-        val patronEnlace = Regex("""(?is)<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>""")
-        patronEnlace.findAll(html).forEach { m ->
-            val href = m.groupValues[1]
-            val texto = m.groupValues[2].replace(Regex("<[^>]+>"), " ").trim().take(80)
-            if (esDirecto(href)) {
-                agregar(if (texto.isEmpty()) tituloPagina else texto, absoluto(href))
-            }
-        }
-
-        if (seguirReproductores) {
-            val patronIframe = Regex("""(?is)<iframe[^>]+(?:src|data-src)=["']([^"']+)["']""")
-            val reproductores = patronIframe.findAll(html)
-                .map { absoluto(it.groupValues[1]) }
-                .filter { it.startsWith("http") }
-                .distinct()
-                .take(6)
-                .toList()
-            for (reproductor in reproductores) {
-                try {
-                    val (htmlReproductor, finalReproductor) = descargarTexto(reproductor, base)
-                    if (htmlReproductor.isNotEmpty()) {
-                        buscarEnHtml(htmlReproductor, finalReproductor, encontrados, seguirReproductores = false)
-                    }
-                } catch (e: Exception) {
-                }
+                }.onFailure { decir("No pude abrir esa página: ${explicar(it)}.") }
             }
         }
     }
@@ -229,145 +119,152 @@ class MainActivity : Activity() {
             textSize = 19f
             setPadding(0, 28, 0, 8)
         })
-        lista.addView(Button(this).apply {
-            text = "Reproducir $nombre"
-            textSize = 19f
-            minHeight = 130
-            setOnClickListener {
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(video.url)))
-                } catch (e: Exception) {
-                    decir("No pude abrir el reproductor para este video.")
-                }
+        lista.addView(boton("Reproducir $nombre") { reproducir(video) })
+        lista.addView(boton("Compartir $nombre") {
+            val enviar = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, video.url)
             }
+            startActivity(Intent.createChooser(enviar, "Compartir video"))
         })
-        lista.addView(Button(this).apply {
-            text = "Compartir $nombre"
-            textSize = 19f
-            minHeight = 130
-            setOnClickListener {
-                val enviar = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, video.url)
-                }
-                startActivity(Intent.createChooser(enviar, "Compartir video"))
-            }
-        })
-        lista.addView(Button(this).apply {
-            text = "Descargar $nombre"
-            textSize = 19f
-            minHeight = 130
-            setOnClickListener { descargarVideo(video) }
-        })
+        lista.addView(boton("Descargar $nombre") { descargarVideo(video) })
     }
 
-    private fun descargarVideo(video: Video) {
-        val sinQuery = video.url.substringBefore("?").lowercase()
-        when {
-            sinQuery.endsWith(".m3u8") -> thread { descargarLista(video) }
-            esDirecto(video.url) -> descargarArchivo(video)
-            else -> decir("Este video es de una plataforma como YouTube o Facebook y no se puede descargar directo desde aquí. Sí puedes reproducirlo y compartirlo con sus botones.")
+    private fun reproducir(video: Video) {
+        val uri = Uri.parse(video.url)
+        val mime = when (video.tipo) {
+            Tipo.ARCHIVO -> "video/*"
+            Tipo.LISTA -> "application/x-mpegURL"
+            Tipo.PLATAFORMA -> null
+        }
+        try {
+            try {
+                val ver = Intent(Intent.ACTION_VIEW)
+                if (mime == null) ver.data = uri else ver.setDataAndType(uri, mime)
+                startActivity(ver)
+            } catch (e: ActivityNotFoundException) {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            }
+        } catch (e: Exception) {
+            decir("No pude abrir el reproductor para este video.")
         }
     }
 
+    private fun descargarVideo(video: Video) {
+        when (video.tipo) {
+            Tipo.ARCHIVO -> descargarArchivo(video)
+            Tipo.LISTA -> {
+                if (!enCurso.add(video.url)) return decir("Ese video ya se está descargando.")
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                thread {
+                    descargarLista(video)
+                    runOnUiThread {
+                        enCurso.remove(video.url)
+                        if (enCurso.isEmpty()) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+            Tipo.PLATAFORMA -> decir("Este video es de una plataforma como YouTube o de un reproductor web y no se puede descargar directo desde aquí. Sí puedes reproducirlo y compartirlo con sus botones.")
+        }
+    }
+
+    private fun limpiarNombre(texto: String) = texto.replace(Regex("[^\\p{L}\\p{M}\\p{N}-]+"), "_")
+        .trim('_').take(60).ifEmpty { "video" }
+
     private fun descargarArchivo(video: Video) {
         try {
-            val nombreArchivo = video.url.substringBefore("?").substringAfterLast("/")
-                .ifEmpty { "video.mp4" }
-                .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val carpeta = "Videos descargados de Descargador Accesible"
+            val original = Uri.parse(video.url).lastPathSegment.orEmpty()
+            val ext = listOf("mp4", "webm", "mkv", "mov", "m4v").firstOrNull { original.lowercase().endsWith(".$it") }
+            val base = if (ext != null) original.dropLast(ext.length + 1) else video.titulo
+            val nombreArchivo = "${limpiarNombre(base)}.${ext ?: "mp4"}"
             val pedido = DownloadManager.Request(Uri.parse(video.url)).apply {
                 setTitle(nombreArchivo)
                 setDescription("Descargando con Descargador Accesible")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "$carpeta/$nombreArchivo")
-                addRequestHeader("User-Agent", agente)
+                addRequestHeader("User-Agent", Buscador.AGENTE)
                 addRequestHeader("Referer", video.referer)
                 addRequestHeader("Accept", "video/mp4,video/*,*/*")
             }
-            val gestor = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            gestor.enqueue(pedido)
-            decir("Descarga iniciada. El video se guardará en Descargas, en la carpeta Videos descargados de Descargador Accesible. Te llegará una notificación cuando termine.")
+            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(pedido)
+            decir("Descarga iniciada. El video se guardará en Descargas, en la carpeta $carpeta. Revisa las notificaciones para saber cuándo termine.")
         } catch (e: Exception) {
-            decir("No pude iniciar la descarga. Error: ${e.message}")
+            decir("No pude iniciar la descarga: ${explicar(e)}.")
+        }
+    }
+
+    /** Baja el pedazo a un archivo temporal para que un reintento no duplique datos. */
+    private fun bajarPedazo(pedazo: Pedazo, referer: String, temporal: File) {
+        var intento = 0
+        while (true) {
+            try {
+                val rango = if (pedazo.largo > 0) "bytes=${pedazo.desde}-${pedazo.desde + pedazo.largo - 1}" else null
+                val con = Buscador.abrir(pedazo.url, referer, rango)
+                try {
+                    if (rango != null && con.responseCode != 206) throw IOException("el servidor no permite descargar por partes")
+                    con.inputStream.use { entrada -> temporal.outputStream().use { entrada.copyTo(it) } }
+                } finally {
+                    con.disconnect()
+                }
+                return
+            } catch (e: IOException) {
+                if (++intento >= 3) throw e
+                Thread.sleep(1000L * intento)
+            }
         }
     }
 
     private fun descargarLista(video: Video) {
+        var destino: Uri? = null
+        val temporal = File(cacheDir, "pedazo-${System.nanoTime()}.tmp")
         try {
-            decir("Descargando el video por pedazos, espera. Te avisaré el avance.")
-            var listaUrl = video.url
-            var contenido = descargarTexto(listaUrl, video.referer).first
-            if (contenido.isEmpty()) throw Exception("la lista del video llegó vacía")
-            if (contenido.contains("#EXT-X-STREAM-INF")) {
-                var mejorCalidad = -1L
-                var mejorVariante: String? = null
-                val lineas = contenido.lines()
-                for (i in lineas.indices) {
-                    val linea = lineas[i].trim()
-                    if (linea.startsWith("#EXT-X-STREAM-INF")) {
-                        val calidad = Regex("BANDWIDTH=(\\d+)").find(linea)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                        val variante = lineas.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()
-                        if (variante != null && calidad >= mejorCalidad) {
-                            mejorCalidad = calidad
-                            mejorVariante = variante
-                        }
-                    }
-                }
-                val variante = mejorVariante ?: throw Exception("la lista del video no trae calidades")
-                listaUrl = URL(URL(listaUrl), variante).toString()
-                contenido = descargarTexto(listaUrl, video.referer).first
+            decir("Descargando el video por pedazos. No salgas de la aplicación hasta que termine; te avisaré el avance.")
+            var (texto, url) = Buscador.texto(video.url, video.referer, siempre = true)
+            if ("#EXT-X-STREAM-INF" in texto) {
+                val r = Buscador.texto(Analizador.mejorVariante(texto, url), video.referer, siempre = true)
+                texto = r.texto
+                url = r.url
             }
-            if (contenido.contains("#EXT-X-KEY") && !contenido.contains("METHOD=NONE")) {
-                decir("Este video está protegido con clave y no se puede descargar. Sí puedes reproducirlo con su botón.")
-                return
-            }
-            val pedazos = contenido.lines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .map { URL(URL(listaUrl), it).toString() }
-            if (pedazos.isEmpty()) throw Exception("la lista del video no trae pedazos")
+            if (!texto.trimStart().startsWith("#EXTM3U")) throw IOException("el enlace no entregó una lista de video")
+            val datos = Analizador.leerLista(texto, url)
+            if (datos.protegida) throw IOException("está protegido con clave")
+            if (datos.pedazos.isEmpty()) throw IOException("la lista del video no trae pedazos")
 
-            val nombreBase = video.titulo.replace(Regex("[^A-Za-z0-9 _-]"), " ")
-                .trim().replace(Regex("\\s+"), "_").take(60).ifEmpty { "video" }
-            val nombreArchivo = nombreBase + "-" + (System.currentTimeMillis() % 100000) + ".ts"
+            val ext = if (datos.mp4) "mp4" else "ts"
+            var nombre = "${limpiarNombre(video.titulo)}-${System.currentTimeMillis() % 100000}.$ext"
             val valores = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, nombreArchivo)
-                put(MediaStore.Downloads.MIME_TYPE, "video/mp2t")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Videos descargados de Descargador Accesible")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, nombre)
+                // Se usa el tipo que Android asocia a la extensión, para que no cambie el nombre.
+                put(MediaStore.MediaColumns.MIME_TYPE, MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: if (datos.mp4) "video/mp4" else "video/mp2t")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$carpeta")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val destino = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, valores)
-                ?: throw Exception("no pude crear el archivo en Descargas")
-            val salida = contentResolver.openOutputStream(destino)
-                ?: throw Exception("no pude abrir el archivo en Descargas")
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, valores)
+                ?: throw IOException("no pude crear el archivo en Descargas")
+            destino = uri
+            val salida = contentResolver.openOutputStream(uri) ?: throw IOException("no pude abrir el archivo en Descargas")
             salida.use { flujo ->
-                pedazos.forEachIndexed { i, pedazo ->
-                    var intento = 0
-                    while (true) {
-                        try {
-                            val con = abrirConexion(pedazo, video.referer)
-                            con.instanceFollowRedirects = true
-                            if (con.responseCode >= 400) {
-                                val codigo = con.responseCode
-                                con.disconnect()
-                                throw Exception("un pedazo del video respondió error $codigo")
-                            }
-                            con.inputStream.use { entrada -> entrada.copyTo(flujo, 65536) }
-                            con.disconnect()
-                            break
-                        } catch (e: Exception) {
-                            intento++
-                            if (intento >= 2) throw e
-                        }
-                    }
-                    if ((i + 1) % 20 == 0 || i + 1 == pedazos.size) {
-                        decir("Descargando: van ${i + 1} de ${pedazos.size} pedazos.")
+                datos.pedazos.forEachIndexed { i, pedazo ->
+                    bajarPedazo(pedazo, video.referer, temporal)
+                    temporal.inputStream().use { it.copyTo(flujo) }
+                    if ((i + 1) % 20 == 0 || i + 1 == datos.pedazos.size) {
+                        decir("Descargando: van ${i + 1} de ${datos.pedazos.size} pedazos.")
                     }
                 }
             }
-            decir("Descarga terminada. El video quedó en Descargas, en la carpeta Videos descargados de Descargador Accesible, con el nombre $nombreArchivo. Si tu reproductor no lo abre, prueba con VLC, que sí abre este tipo de archivo.")
+            val listo = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            contentResolver.update(uri, listo, null, null)
+            destino = null
+            contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) nombre = it.getString(0) }
+            val vivo = if (datos.enVivo) " Parece una transmisión en vivo, así que solo se guardó la parte disponible." else ""
+            decir("Descarga terminada. El video quedó en Descargas, en la carpeta $carpeta, con el nombre $nombre.$vivo Si tu reproductor no lo abre, prueba con VLC.")
         } catch (e: Exception) {
-            decir("No pude descargar este video. Error: ${e.message}. Sí puedes reproducirlo con su botón.")
+            destino?.let { contentResolver.delete(it, null, null) }
+            decir("No pude descargar este video: ${explicar(e)}. Puedes intentar reproducirlo con su botón.")
+        } finally {
+            temporal.delete()
         }
     }
 }
